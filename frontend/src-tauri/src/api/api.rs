@@ -1289,16 +1289,39 @@ pub async fn api_get_custom_openai_config<R: Runtime>(
     }
 }
 
-/// Tests the connection to a custom OpenAI-compatible endpoint
-/// Makes a minimal request to verify the endpoint is reachable and responds correctly
-#[tauri::command]
-pub async fn api_test_custom_openai_connection<R: Runtime>(
-    _app: AppHandle<R>,
-    endpoint: String,
+fn build_custom_openai_test_request(model: &str) -> serde_json::Value {
+    serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "Reply with OK"}]
+    })
+}
+
+fn is_valid_openai_chat_completion_response(json: &serde_json::Value) -> bool {
+    let Some(message) = json
+        .get("choices")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|choices| choices.first())
+        .and_then(|choice| choice.get("message"))
+        .and_then(serde_json::Value::as_object)
+    else {
+        return false;
+    };
+
+    message.contains_key("content")
+        || message.contains_key("reasoning_content")
+        || message.contains_key("reasoning")
+        || message
+            .get("role")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|role| role == "assistant")
+}
+
+async fn test_custom_openai_connection_inner(
+    endpoint: &str,
     api_key: Option<String>,
-    model: String,
+    model: &str,
 ) -> Result<serde_json::Value, String> {
-    let endpoint_origin = url_origin_for_log(&endpoint);
+    let endpoint_origin = url_origin_for_log(endpoint);
     log_info!(
         "Custom OpenAI connection test requested; endpoint_origin={}, model={}",
         endpoint_origin,
@@ -1310,11 +1333,7 @@ pub async fn api_test_custom_openai_connection<R: Runtime>(
     }
 
     let url = format!("{}/chat/completions", endpoint.trim_end_matches('/'));
-    let test_request = serde_json::json!({
-        "model": model,
-        "messages": [{"role": "user", "content": "Hi"}],
-        "max_tokens": 5
-    });
+    let test_request = build_custom_openai_test_request(model);
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
@@ -1341,18 +1360,7 @@ pub async fn api_test_custom_openai_connection<R: Runtime>(
 
             if status.is_success() {
                 match serde_json::from_str::<serde_json::Value>(&response_text) {
-                    Ok(json) if json
-                        .get("choices")
-                        .and_then(serde_json::Value::as_array)
-                        .and_then(|choices| choices.first())
-                        .and_then(|choice| choice.get("message"))
-                        .and_then(|message| {
-                            message
-                                .get("content")
-                                .or_else(|| message.get("reasoning_content"))
-                        })
-                        .is_some() =>
-                    {
+                    Ok(json) if is_valid_openai_chat_completion_response(&json) => {
                         log_info!(
                             "Custom OpenAI connection validated; endpoint_origin={}, status={}",
                             endpoint_origin,
@@ -1370,7 +1378,7 @@ pub async fn api_test_custom_openai_connection<R: Runtime>(
                             endpoint_origin,
                             status
                         );
-                        Err("Endpoint is reachable but doesn't appear to be OpenAI-compatible. Response is missing 'choices' array or 'message.content' / 'message.reasoning_content' field.".to_string())
+                        Err("Endpoint is reachable but doesn't appear to be OpenAI-compatible. Response is missing 'choices' array or a valid assistant 'message' object.".to_string())
                     }
                     Err(error) => {
                         log_warn!(
@@ -1407,6 +1415,18 @@ pub async fn api_test_custom_openai_connection<R: Runtime>(
     }
 }
 
+/// Tests the connection to a custom OpenAI-compatible endpoint
+/// Makes a minimal request to verify the endpoint is reachable and responds correctly
+#[tauri::command]
+pub async fn api_test_custom_openai_connection<R: Runtime>(
+    _app: AppHandle<R>,
+    endpoint: String,
+    api_key: Option<String>,
+    model: String,
+) -> Result<serde_json::Value, String> {
+    test_custom_openai_connection_inner(&endpoint, api_key, &model).await
+}
+
 #[cfg(test)]
 mod external_url_tests {
     use super::parse_external_url;
@@ -1432,5 +1452,177 @@ mod external_url_tests {
         ] {
             assert!(parse_external_url(raw).is_err(), "accepted {raw:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod custom_openai_connection_tests {
+    use super::{
+        build_custom_openai_test_request,
+        is_valid_openai_chat_completion_response,
+        test_custom_openai_connection_inner,
+    };
+    use serde_json::json;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    #[test]
+    fn custom_openai_test_request_omits_max_tokens() {
+        let body = build_custom_openai_test_request("gemini-4-hydrogen");
+        assert_eq!(body["model"], "gemini-4-hydrogen");
+        assert!(body.get("max_tokens").is_none());
+        assert_eq!(body["messages"][0]["role"], "user");
+    }
+
+    #[test]
+    fn custom_openai_response_validation_accepts_compatible_assistant_messages() {
+        for payload in [
+            json!({"choices": [{"message": {"role": "assistant", "content": "OK"}}]}),
+            json!({"choices": [{"message": {"role": "assistant", "content": null}}]}),
+            json!({"choices": [{"message": {"reasoning_content": "thinking"}}]}),
+            json!({"choices": [{"message": {"reasoning": "thinking"}}]}),
+            json!({
+                "choices": [{
+                    "finish_reason": "length",
+                    "index": 0,
+                    "message": {"role": "assistant"}
+                }]
+            }),
+        ] {
+            assert!(
+                is_valid_openai_chat_completion_response(&payload),
+                "expected compatible response to pass: {payload}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_openai_response_validation_rejects_incompatible_payloads() {
+        for payload in [
+            json!({"status": "ok"}),
+            json!({"choices": []}),
+            json!({"choices": [{}]}),
+            json!({"choices": [{"message": {}}]}),
+            json!({"choices": [{"message": {"role": "user"}}]}),
+            json!({"choices": [{"message": "not-an-object"}]}),
+            json!({"choices": [{"text": "legacy-completion"}]}),
+        ] {
+            assert!(
+                !is_valid_openai_chat_completion_response(&payload),
+                "expected incompatible response to fail: {payload}"
+            );
+        }
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 1024];
+
+        loop {
+            let bytes_read = stream.read(&mut buffer).await.unwrap();
+            assert_ne!(bytes_read, 0, "connection closed before completing request");
+            request.extend_from_slice(&buffer[..bytes_read]);
+
+            let Some(headers_end) = request
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .map(|position| position + 4)
+            else {
+                continue;
+            };
+            let content_length = std::str::from_utf8(&request[..headers_end])
+                .unwrap()
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            if request.len() >= headers_end + content_length {
+                return String::from_utf8(request).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_openai_connection_test_handles_gemini_style_endpoint_and_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let raw_request = read_http_request(&mut stream).await;
+            let (headers, body) = raw_request.split_once("\r\n\r\n").unwrap();
+            assert!(headers.starts_with("POST /v1beta/openai/chat/completions "));
+            assert!(headers
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("authorization: Bearer test-key")));
+
+            let parsed_body: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(parsed_body["model"], "gemini-4-hydrogen");
+            assert!(parsed_body.get("max_tokens").is_none());
+
+            let response_body = json!({
+                "choices": [{
+                    "finish_reason": "length",
+                    "index": 0,
+                    "message": {"role": "assistant"}
+                }],
+                "model": "gemini-4-hydrogen",
+                "object": "chat.completion"
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let result = test_custom_openai_connection_inner(
+            &format!("http://{addr}/v1beta/openai/"),
+            Some("test-key".to_string()),
+            "gemini-4-hydrogen",
+        )
+        .await
+        .unwrap();
+
+        server.await.unwrap();
+        assert_eq!(result["status"], "success");
+        assert_eq!(result["http_status"], 200);
+    }
+
+    #[tokio::test]
+    async fn custom_openai_connection_test_rejects_non_openai_json() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut stream).await;
+
+            let response_body = json!({"status": "ok"}).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let error = test_custom_openai_connection_inner(
+            &format!("http://{addr}/v1"),
+            None,
+            "test-model",
+        )
+        .await
+        .unwrap_err();
+
+        server.await.unwrap();
+        assert!(error.contains("doesn't appear to be OpenAI-compatible"));
     }
 }
