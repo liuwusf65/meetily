@@ -221,11 +221,25 @@ jobs:
           echo "Copied llama-helper to frontend/src-tauri/binaries/"
           ls -la frontend/src-tauri/binaries/
 
+      - name: Configure updater signing
+        id: updater-config
+        env:
+          HAS_UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          if [ "$HAS_UPDATER_KEY" != "true" ]; then
+            echo "TAURI_SIGNING_PRIVATE_KEY not configured; disabling updater artifact signing"
+            CONFIG_PATH="${RUNNER_TEMP}/tauri.no-updater.conf.json"
+            printf '{"bundle":{"createUpdaterArtifacts":false}}\n' > "$CONFIG_PATH"
+            echo "args=--config \"$CONFIG_PATH\"" >> "$GITHUB_OUTPUT"
+          else
+            echo "args=" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Build Tauri app
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Tauri updater signing (ALWAYS enabled for .sig files)
+          # Tauri updater signing (enabled when TAURI_SIGNING_PRIVATE_KEY is configured)
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           # License validation RSA public key (embedded at build time)
@@ -236,7 +250,7 @@ jobs:
           SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
         with:
           projectPath: frontend
-          args: --target x86_64-unknown-linux-gnu --features openblas ${{ steps.build-profile.outputs.args }}
+          args: --target x86_64-unknown-linux-gnu --features openblas ${{ steps.build-profile.outputs.args }} ${{ steps.updater-config.outputs.args }}
 
       - name: Verify build artifacts
         run: |
